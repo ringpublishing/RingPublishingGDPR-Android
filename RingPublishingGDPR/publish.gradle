@@ -52,3 +52,8 @@ publishing {
 
     }
 }
+
+// The publication points at the AAR file, so Gradle does not know which task creates it.
+// Build it first, otherwise publish uploads whatever old AAR lies in build/outputs.
+tasks.withType(PublishToMavenRepository).configureEach { dependsOn 'assembleRelease' }
+tasks.withType(PublishToMavenLocal).configureEach { dependsOn 'assembleRelease' }

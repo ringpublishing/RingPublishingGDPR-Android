@@ -1,0 +1,129 @@
+name: Release
+
+# Manual release from master: builds and tests the library, publishes it to GitHub Packages,
+# tags the commit and creates the GitHub release with the notes from Changelogs/<version>.
+# The version comes from sdk_version_name in gradle.properties. See RELEASING.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only check, build and test. Do not publish, tag or create the release.
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # tag and GitHub release
+  packages: write   # GitHub Packages
+
+env:
+  PACKAGE_REPO: ringpublishing/RingPublishingGDPR-Android
+  PACKAGE_ORG: ringpublishing
+  PACKAGE_NAME: com.ringpublishing.gdpr
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    steps:
+      - name: Release only from master
+        if: github.ref != 'refs/heads/master'
+        run: |
+          echo "::error::Run the release workflow from master, not from ${GITHUB_REF_NAME}"
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Read the version and check the release notes
+        id: version
+        run: |
+          VERSION=$(sed -n 's/^sdk_version_name=//p' gradle.properties | tr -d '[:space:]')
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::sdk_version_name in gradle.properties is '$VERSION', expected MAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          if [ ! -f "Changelogs/$VERSION" ]; then
+            echo "::error::Missing Changelogs/$VERSION"
+            exit 1
+          fi
+          if ! grep -qF "$VERSION Release notes" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no section for $VERSION"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Stop if the version is already released
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "::error::Release $VERSION already exists. Bump sdk_version_name in a PR first."
+            exit 1
+          fi
+
+      - name: Check whether the package version is already published
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          versions=$(gh api --paginate "orgs/${PACKAGE_ORG}/packages/maven/${PACKAGE_NAME}/versions" --jq '.[].name')
+          if grep -qxF "$VERSION" <<< "$versions"; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::$VERSION is already in GitHub Packages, the upload will be skipped"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Unit tests and release AAR
+        run: ./gradlew --console=plain :RingPublishingGDPR:testDebugUnitTest :RingPublishingGDPR:assembleRelease
+
+      - name: Publish to GitHub Packages
+        if: ${{ !inputs.dry_run && steps.package.outputs.published != 'true' }}
+        env:
+          GITHUB_USER: ${{ github.actor }}
+          GITHUB_PERSONAL_ACCESS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./gradlew --console=plain :RingPublishingGDPR:publish
+
+      - name: Tag and create the GitHub release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          remote_commit=$(git ls-remote origin "refs/tags/$VERSION" "refs/tags/$VERSION^{}" | awk 'END {print $1}')
+          if [ -z "$remote_commit" ]; then
+            git tag -a "$VERSION" -m "$VERSION (release workflow)" "$GITHUB_SHA"
+            git push origin "refs/tags/$VERSION"
+          elif [ "$remote_commit" != "$GITHUB_SHA" ]; then
+            echo "::error::Tag $VERSION already exists on another commit ($remote_commit), expected $GITHUB_SHA"
+            exit 1
+          fi
+          gh release create "$VERSION" --verify-tag --title "$VERSION" --notes-file "Changelogs/$VERSION"
+
+      - name: Summary
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run for $VERSION: checks, build and tests passed. Nothing was published." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Released $VERSION: [release](https://github.com/${PACKAGE_REPO}/releases/tag/$VERSION), package com.ringpublishing:gdpr:$VERSION" >> "$GITHUB_STEP_SUMMARY"
+          fi
